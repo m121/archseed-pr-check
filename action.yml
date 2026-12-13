@@ -1,0 +1,131 @@
+name: Archseed PR architecture check
+description: POST changed files and .archseed/baseline.yml to Archseed PR Check API (Pro)
+branding:
+  icon: shield
+  color: black
+
+inputs:
+  api-url:
+    description: Archseed API base URL (default https://www.archseed.co)
+    required: false
+    default: https://www.archseed.co
+  api-key:
+    description: Clerk user API key (ARCHSEED_API_KEY secret)
+    required: true
+  baseline-path:
+    description: Path to baseline YAML in the repo
+    required: false
+    default: .archseed/baseline.yml
+  base-ref:
+    description: Git base ref for diff (e.g. origin/main)
+    required: false
+    default: origin/main
+
+runs:
+  using: composite
+  steps:
+    - name: Run Archseed PR check
+      shell: bash
+      env:
+        ARCHSEED_API_URL: ${{ inputs.api-url }}
+        ARCHSEED_API_KEY: ${{ inputs.api-key }}
+        BASELINE_PATH: ${{ inputs.baseline-path }}
+        BASE_REF: ${{ inputs.base-ref }}
+      run: |
+        set -euo pipefail
+
+        if [ ! -f "$BASELINE_PATH" ]; then
+          echo "No $BASELINE_PATH — skipping Archseed PR check."
+          exit 0
+        fi
+
+        BASELINE_JSON=$(node -e "const fs=require('fs'); process.stdout.write(JSON.stringify(fs.readFileSync(process.env.BASELINE_PATH,'utf8')))")
+        PREV_PKG=""
+        CURR_PKG=""
+        if [ -f package.json ]; then
+          CURR_PKG=$(node -e "const fs=require('fs'); process.stdout.write(JSON.stringify(fs.readFileSync('package.json','utf8')))")
+          if git cat-file -e "${BASE_REF}:package.json" 2>/dev/null; then
+            PREV_PKG=$(node -e "const {execSync}=require('child_process'); const b=process.env.BASE_REF; process.stdout.write(JSON.stringify(execSync('git show '+b+':package.json',{encoding:'utf8'})))")
+          fi
+        fi
+
+        FILES_JSON=$(node <<'NODE'
+        const { execSync } = require("child_process");
+        const fs = require("fs");
+        const base = process.env.BASE_REF;
+        const out = execSync(`git diff --name-only --diff-filter=ACMR ${base}...HEAD`, {
+          encoding: "utf8",
+        });
+        const paths = out.split("\n").map((l) => l.trim()).filter(Boolean);
+        const files = [];
+        for (const rel of paths) {
+          if (!/\.(tsx?|jsx?)$/.test(rel)) continue;
+          if (rel.startsWith(".archseed/")) continue;
+          try {
+            const content = fs.readFileSync(rel, "utf8");
+            let status = "modified";
+            try {
+              execSync(`git cat-file -e ${base}:${rel}`, { stdio: "ignore" });
+            } catch {
+              status = "added";
+            }
+            files.push({ relativePath: rel.replace(/\\/g, "/"), content, status });
+          } catch {
+            // skip unreadable
+          }
+        }
+        process.stdout.write(JSON.stringify(files));
+        NODE
+        )
+
+        if [ "$FILES_JSON" = "[]" ]; then
+          echo "No TS/JS file changes — Archseed PR check passed."
+          exit 0
+        fi
+
+        RESPONSE=$(node <<NODE
+        const payload = {
+          baselineYaml: $BASELINE_JSON,
+          files: $FILES_JSON,
+          previousPackageJson: $PREV_PKG || undefined,
+          currentPackageJson: $CURR_PKG || undefined,
+        };
+        (async () => {
+          const res = await fetch(process.env.ARCHSEED_API_URL.replace(/\\/$/, "") + "/api/v1/pr-check", {
+            method: "POST",
+            headers: {
+              Authorization: "Bearer " + process.env.ARCHSEED_API_KEY,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+          });
+          const text = await res.text();
+          process.stdout.write(JSON.stringify({ status: res.status, body: text }));
+        })();
+        NODE
+        )
+
+        STATUS=$(node -e "const r=JSON.parse(process.argv[1]); console.log(r.status)" "$RESPONSE")
+        BODY=$(node -e "const r=JSON.parse(process.argv[1]); console.log(r.body)" "$RESPONSE")
+
+        echo "$BODY" | node -e "
+        let raw = '';
+        process.stdin.on('data', (c) => (raw += c));
+        process.stdin.on('end', () => {
+          try {
+            const j = JSON.parse(raw);
+            if (j.report) console.log(j.report);
+            else console.log(raw);
+          } catch {
+            console.log(raw);
+          }
+        });
+        "
+
+        if [ "$STATUS" = "200" ]; then
+          echo "Archseed PR check passed."
+          exit 0
+        fi
+
+        echo "Archseed PR check failed (HTTP $STATUS)."
+        exit 1
