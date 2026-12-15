@@ -20,6 +20,10 @@ inputs:
     description: Git base ref for diff (e.g. origin/main)
     required: false
     default: origin/main
+  github-token:
+    description: Token to post warning comments on pull_request (defaults to github.token)
+    required: false
+    default: ${{ github.token }}
 
 runs:
   using: composite
@@ -31,6 +35,9 @@ runs:
         ARCHSEED_API_KEY: ${{ inputs.api-key }}
         BASELINE_PATH: ${{ inputs.baseline-path }}
         BASE_REF: ${{ inputs.base-ref }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
       run: |
         set -euo pipefail
 
@@ -150,8 +157,50 @@ runs:
         });
         "
 
+        # Post report as a PR comment for warnings (and failures). Warn-only does not fail.
+        if [ -n "${PR_NUMBER:-}" ] && [ -n "${GITHUB_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+          ARCHSEED_RESPONSE="$RESPONSE" node <<'COMMENT' || true
+        (async () => {
+          const res = JSON.parse(process.env.ARCHSEED_RESPONSE || "{}");
+          let payload;
+          try { payload = JSON.parse(res.body); } catch { payload = { report: res.body }; }
+          const warningCount = Number(payload.warningCount || 0);
+          const blockingCount = Number(payload.blockingCount || 0);
+          const status = Number(res.status);
+          const shouldComment =
+            (status === 200 && warningCount > 0) ||
+            (status !== 200 && Boolean(payload.report || blockingCount || warningCount));
+          if (!shouldComment) return;
+          const title =
+            blockingCount > 0
+              ? `### Archseed check — ${blockingCount} blocking`
+              : `### Archseed check — ${warningCount} warning(s) (not failing)`;
+          const body = `${title}\n\n\`\`\`\n${payload.report || res.body}\n\`\`\`\n`;
+          const [owner, repo] = process.env.GITHUB_REPOSITORY.split("/");
+          const r = await fetch(
+            `https://api.github.com/repos/${owner}/${repo}/issues/${process.env.PR_NUMBER}/comments`,
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+                Accept: "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({ body }),
+            },
+          );
+          if (!r.ok) {
+            console.error(`Could not post PR comment (HTTP ${r.status}): ${await r.text()}`);
+          } else {
+            console.log("Posted Archseed report as PR comment.");
+          }
+        })();
+        COMMENT
+        fi
+
         if [ "$STATUS" = "200" ]; then
-          echo "Archseed PR check passed."
+          echo "Archseed PR check passed (warnings do not fail the job)."
           exit 0
         fi
 
