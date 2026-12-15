@@ -38,6 +38,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         GITHUB_REPOSITORY: ${{ github.repository }}
+        LOG_PATH: .archseed/baseline-log.yml
       run: |
         set -euo pipefail
 
@@ -47,6 +48,21 @@ runs:
         fi
 
         BASELINE_JSON=$(node -e "const fs=require('fs'); process.stdout.write(JSON.stringify(fs.readFileSync(process.env.BASELINE_PATH,'utf8')))")
+        PREV_BASELINE_JSON=""
+        if git cat-file -e "${BASE_REF}:${BASELINE_PATH}" 2>/dev/null; then
+          PREV_BASELINE_JSON=$(node -e "const {execSync}=require('child_process'); const b=process.env.BASE_REF; const p=process.env.BASELINE_PATH; process.stdout.write(JSON.stringify(execSync('git show '+b+':'+p,{encoding:'utf8'})))")
+        fi
+
+        LOG_PATH=".archseed/baseline-log.yml"
+        BASELINE_LOG_JSON=""
+        PREV_BASELINE_LOG_JSON=""
+        if [ -f "$LOG_PATH" ]; then
+          BASELINE_LOG_JSON=$(node -e "const fs=require('fs'); process.stdout.write(JSON.stringify(fs.readFileSync(process.env.LOG_PATH,'utf8')))" )
+        fi
+        if git cat-file -e "${BASE_REF}:${LOG_PATH}" 2>/dev/null; then
+          PREV_BASELINE_LOG_JSON=$(LOG_PATH="$LOG_PATH" node -e "const {execSync}=require('child_process'); const b=process.env.BASE_REF; const p=process.env.LOG_PATH; process.stdout.write(JSON.stringify(execSync('git show '+b+':'+p,{encoding:'utf8'})))")
+        fi
+
         PREV_PKG=""
         CURR_PKG=""
         if [ -f package.json ]; then
@@ -113,7 +129,12 @@ runs:
         NODE
         )
 
-        if [ "$FILES_JSON" = "[]" ]; then
+        BASELINE_CHANGED=0
+        if [ -n "$PREV_BASELINE_JSON" ] && [ "$PREV_BASELINE_JSON" != "$BASELINE_JSON" ]; then
+          BASELINE_CHANGED=1
+        fi
+
+        if [ "$FILES_JSON" = "[]" ] && [ "$BASELINE_CHANGED" = "0" ]; then
           echo "No TS/JS file changes — Archseed PR check passed."
           exit 0
         fi
@@ -122,8 +143,11 @@ runs:
         const payload = {
           baselineYaml: $BASELINE_JSON,
           files: $FILES_JSON,
-          previousPackageJson: $PREV_PKG || undefined,
-          currentPackageJson: $CURR_PKG || undefined,
+          previousPackageJson: ${PREV_PKG:-undefined},
+          currentPackageJson: ${CURR_PKG:-undefined},
+          previousBaselineYaml: ${PREV_BASELINE_JSON:-undefined},
+          baselineLogYaml: ${BASELINE_LOG_JSON:-undefined},
+          previousBaselineLogYaml: ${PREV_BASELINE_LOG_JSON:-undefined},
         };
         (async () => {
           const res = await fetch(process.env.ARCHSEED_API_URL.replace(/\\/$/, "") + "/api/v1/pr-check", {
