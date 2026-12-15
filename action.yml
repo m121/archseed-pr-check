@@ -53,23 +53,51 @@ runs:
         const { execSync } = require("child_process");
         const fs = require("fs");
         const base = process.env.BASE_REF;
-        const out = execSync(`git diff --name-only --diff-filter=ACMR ${base}...HEAD`, {
-          encoding: "utf8",
-        });
-        const paths = out.split("\n").map((l) => l.trim()).filter(Boolean);
+        const out = execSync(
+          `git diff -M --name-status --diff-filter=ACMR ${base}...HEAD`,
+          { encoding: "utf8" },
+        );
         const files = [];
-        for (const rel of paths) {
-          if (!/\.(tsx?|jsx?)$/.test(rel)) continue;
+        for (const line of out.split("\n").map((l) => l.trim()).filter(Boolean)) {
+          const parts = line.split("\t");
+          const statusRaw = parts[0] || "";
+          let status = "modified";
+          let previousPath;
+          let rel;
+          if (statusRaw.startsWith("R") && parts.length >= 3) {
+            status = "renamed";
+            previousPath = parts[1].replace(/\\/g, "/");
+            rel = parts[2];
+          } else if (statusRaw.startsWith("A")) {
+            status = "added";
+            rel = parts[1];
+          } else {
+            status = "modified";
+            rel = parts[1];
+          }
+          if (!rel || !/\.(tsx?|jsx?)$/.test(rel)) continue;
           if (rel.startsWith(".archseed/")) continue;
           try {
             const content = fs.readFileSync(rel, "utf8");
-            let status = "modified";
-            try {
-              execSync(`git cat-file -e ${base}:${rel}`, { stdio: "ignore" });
-            } catch {
-              status = "added";
+            const entry = {
+              relativePath: rel.replace(/\\/g, "/"),
+              content,
+              status,
+            };
+            if (previousPath) entry.previousPath = previousPath;
+            const basePath = previousPath || rel;
+            if (status !== "added") {
+              try {
+                entry.baseContent = execSync(`git show ${base}:${basePath}`, {
+                  encoding: "utf8",
+                });
+              } catch {
+                // Uncertain base → treat as new (no baseContent)
+                entry.status = "added";
+                delete entry.previousPath;
+              }
             }
-            files.push({ relativePath: rel.replace(/\\/g, "/"), content, status });
+            files.push(entry);
           } catch {
             // skip unreadable
           }
