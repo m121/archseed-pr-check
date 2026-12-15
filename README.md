@@ -37,6 +37,11 @@ If `baseline.yml` is missing, the job skips (exit 0).
 | `api-url` | `https://www.archseed.co` | API origin |
 | `baseline-path` | `.archseed/baseline.yml` | Baseline file |
 | `base-ref` | `origin/main` | Diff base |
+| `github-token` | `${{ github.token }}` | Post warn/fail reports as PR comments |
+
+Warn-severity findings comment and exit 0; blocking findings fail the job. Changing `baseline.yml` requires an append-only `.archseed/baseline-log.yml` entry with a short `reason`.
+
+Pro currently supports **Next.js + TypeScript** only. Free MCP is advisory; only this CI path enforces.
 
 API: `POST https://www.archseed.co/api/v1/pr-check`  
-Docs: [archseed.co/docs#pr-checks](https://www.archseed.co/docs#pr-checks)
+Docs: [archseed.co](https://www.archseed.co)
